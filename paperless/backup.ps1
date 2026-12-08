@@ -30,9 +30,42 @@ $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
 $pp   = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
 [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 
-& $docker compose -f (Join-Path $stack 'docker-compose.yml') --project-directory $stack exec -T webserver document_exporter ../export -d --no-progress-bar --passphrase $pp 2>&1 | Out-File -Append -Encoding utf8 $log
-$exportCode = $LASTEXITCODE
-Add-Content $log "[$(Stamp)] export finished, exit code $exportCode"
+# The export normally takes under a minute. It runs as a job with a timeout because on 2026-12-06 it hung
+# silently until Task Scheduler killed the whole task, leaving no trace in this log.
+$exportTimeoutMin = 30
+$compose = @('compose', '-f', (Join-Path $stack 'docker-compose.yml'), '--project-directory', $stack)
+$job = Start-Job -ArgumentList $docker, $compose, $pp -ScriptBlock {
+    param($docker, $compose, $pp)
+    & $docker @compose exec -T webserver document_exporter ../export -d --no-progress-bar --passphrase $pp 2>&1 | ForEach-Object { "$_" }
+    "EXITCODE=$LASTEXITCODE"
+}
+if (Wait-Job $job -Timeout ($exportTimeoutMin * 60)) {
+    $out = @(Receive-Job $job); Remove-Job $job
+    $last = $out | Select-Object -Last 1
+    $exportCode = if ($last -match '^EXITCODE=(-?\d+)$') { [int]$Matches[1] } else { 99 }
+    $out | Where-Object { $_ -notmatch '^EXITCODE=' } | Out-File -Append -Encoding utf8 $log
+    Add-Content $log "[$(Stamp)] export finished, exit code $exportCode"
+} else {
+    Stop-Job $job; Remove-Job $job -Force
+    # Stop the orphaned docker client (matched by command line, never logged: it holds the passphrase)
+    # and the exporter inside the container (the image has no pkill, hence python).
+    Get-CimInstance Win32_Process -Filter "Name='docker.exe'" | Where-Object { $_.CommandLine -like '*document_exporter*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $py = @'
+import os, signal
+me, n = os.getpid(), 0
+for p in filter(str.isdigit, os.listdir('/proc')):
+    try:
+        if int(p) != me and b'document_exporter' in open('/proc/%s/cmdline' % p, 'rb').read():
+            os.kill(int(p), signal.SIGTERM); n += 1
+    except OSError:
+        pass
+print('stopped %d exporter process(es) in the container' % n)
+'@
+    $killed = (& $docker @compose exec -T webserver python3 -c $py 2>&1) | Select-Object -Last 1
+    Add-Content $log "[$(Stamp)] export TIMED OUT after $exportTimeoutMin min ($killed); copies skipped, previous ones kept"
+    exit 5
+}
 if ($exportCode -ne 0) { Add-Content $log "[$(Stamp)] copy to D skipped because the export failed (previous copy kept)"; exit $exportCode }
 
 $exitCode = 0
